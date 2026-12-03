@@ -1,0 +1,28 @@
+name: OpsBeacon monitor
+
+# Opens/closes alert tickets from agent check-ins and flags SLA breaches.
+on:
+  schedule:
+    # Every 30 min keeps a private repo inside the free 2,000 Actions minutes/month
+    # (each run bills as 1 minute). On GitHub Pro (3,000 min) "*/20" also fits.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: opsbeacon-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run monitor
+        run: python3 .github/opsbeacon/monitor.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
