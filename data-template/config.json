@@ -1,0 +1,16 @@
+{
+  "name": "My MSP",
+  "offline_minutes": 15,
+  "technicians": ["hardwaremack-prog"],
+  "companies": [
+    { "slug": "internal", "name": "Internal IT", "contact": "", "phone": "", "plan": "Internal" },
+    { "slug": "example-client", "name": "Example Client LLC", "contact": "Jane Doe", "phone": "(555) 010-0000", "plan": "Managed Pro" }
+  ],
+  "sla": {
+    "P1": { "response": 15,  "resolve": 240 },
+    "P2": { "response": 60,  "resolve": 480 },
+    "P3": { "response": 240, "resolve": 1440 },
+    "P4": { "response": 480, "resolve": 4320 }
+  },
+  "alert_priority": { "critical": "P2", "warning": "P3" }
+}
