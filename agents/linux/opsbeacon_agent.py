@@ -4,17 +4,22 @@
 One run = one check-in. A systemd timer runs it every 5 minutes.
 Standard library only (no pip installs needed on a fresh Pi).
 
-What it does each run:
-  1. Collects health: CPU, memory, disks, temperature, uptime, IPs,
-     pending apt updates, reboot-required, watched services.
-  2. Evaluates checks against thresholds -> list of alerts.
-  3. Writes devices/<id>.json to the data repo (keeps ~4h of history).
-  4. If allow_jobs is on, runs queued jobs from jobs/<id>/ using scripts
+Each run:
+  1. Reads its monitoring settings (thresholds, watched services, network
+     checks) from config.json in the data repo — managed from the console.
+  2. Collects health: CPU, memory, disks, temperature, Pi power/throttling,
+     software RAID, uptime, IPs, pending updates (+ names), reboot-required,
+     watched services, network checks (ping / TCP).
+  3. Evaluates checks against thresholds -> alerts.
+  4. Writes devices/<id>.json (4 h of metrics + 30-day disk trend).
+  5. Once a day writes inventory/<id>.json (hardware + installed packages).
+  6. If allow_jobs is on, runs queued jobs from jobs/<id>/ using scripts
      from scripts/linux/ in the same repo, and writes the results back.
 
 Config: /etc/opsbeacon/config.json (mode 600). See install.sh.
 """
 import base64
+import hashlib
 import json
 import os
 import platform
@@ -27,12 +32,14 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
-VERSION = "1.0.0"
+VERSION = "2.0.0"
 CONFIG_PATH = os.environ.get("OPSBEACON_CONFIG", "/etc/opsbeacon/config.json")
 STATE_DIR = os.environ.get("OPSBEACON_STATE", "/var/lib/opsbeacon")
 HISTORY_POINTS = 48  # 4 hours at 5-minute check-ins
+TREND_DAYS = 30
 API = os.environ.get("OPSBEACON_API_URL", "https://api.github.com")
 SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+\.sh$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
 
 DEFAULT_THRESHOLDS = {
     "cpu_percent": 90,      # sustained over cpu_samples check-ins
@@ -43,6 +50,8 @@ DEFAULT_THRESHOLDS = {
     "temp_warn_c": 75,
     "temp_crit_c": 82,
     "reboot_days": 7,
+    "av_signature_days": 3,
+    "probe_failures": 2,    # network check must fail this many times in a row
 }
 
 
@@ -79,7 +88,8 @@ class GitHub:
             if allow404 and e.code == 404:
                 return None
             detail = e.read().decode(errors="replace")[:300]
-            raise RuntimeError(f"GitHub {e.code} on {method} {path}: {detail}") from None
+            hint = " (the agent token was rejected — it may have expired or been deleted)" if e.code == 401 else ""
+            raise RuntimeError(f"GitHub {e.code} on {method} {path}{hint}: {detail}") from None
 
     def contents(self, path):
         return self.request("GET", f"/repos/{self.repo}/contents/{path}", allow404=True)
@@ -106,6 +116,24 @@ class GitHub:
                     del body["sha"]
                 return self.request("PUT", f"/repos/{self.repo}/contents/{path}", body)
             raise
+
+
+# ---------------------------------------------------------------- policy (central settings)
+
+def merge_policy(local_cfg, repo_cfg, device_id, client):
+    """Effective thresholds/services/probes: defaults < local < repo global < client < device."""
+    pol = (repo_cfg or {}).get("policy") or {}
+    cl = (pol.get("clients") or {}).get(client) or {}
+    own = (pol.get("devices") or {}).get(device_id) or {}
+    th = {**DEFAULT_THRESHOLDS, **(local_cfg.get("thresholds") or {}), **(pol.get("thresholds") or {}),
+          **(cl.get("thresholds") or {}), **(own.get("thresholds") or {})}
+    services = []
+    for s in (local_cfg.get("watch_services") or []) + ((pol.get("watch_services") or {}).get("linux") or []) \
+            + ((cl.get("watch_services") or {}).get("linux") or []) + (own.get("watch_services") or []):
+        if s and s not in services:
+            services.append(s)
+    probes = [p for p in (own.get("probes") or []) if isinstance(p, dict) and HOST_RE.match(str(p.get("host", "")))]
+    return {"thresholds": th, "services": services, "probes": probes}
 
 
 # ---------------------------------------------------------------- collectors
@@ -199,6 +227,48 @@ def temperature():
     return round(best, 1) if best is not None else None
 
 
+def parse_throttled(text):
+    """'throttled=0x50005' -> power dict (Raspberry Pi vcgencmd)."""
+    m = re.search(r"0x([0-9a-fA-F]+)", text or "")
+    if not m:
+        return None
+    v = int(m.group(1), 16)
+    return {"throttled": f"0x{v:x}", "under_voltage": bool(v & 0x1), "freq_capped": bool(v & 0x2),
+            "throttled_now": bool(v & 0x4), "under_voltage_since_boot": bool(v & 0x10000)}
+
+
+def pi_power():
+    if not os.path.exists("/usr/bin/vcgencmd"):
+        return None
+    code, out = run(["vcgencmd", "get_throttled"], timeout=5)
+    return parse_throttled(out) if code == 0 else None
+
+
+def parse_mdstat(text):
+    """Software RAID arrays from /proc/mdstat."""
+    arrays = []
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^(md\S*)\s*:\s*(\S+)\s+(?:\((?:auto-)?read-only\)\s+)?(raid\d+|linear|raid10)?\s*(.*)$", line)
+        if not m:
+            continue
+        name, state, level, rest = m.group(1), m.group(2), m.group(3) or "", m.group(4)
+        members_raw = rest.split()
+        failed = any("(F)" in x for x in members_raw)
+        members = [re.sub(r"\[\d+\]|\(\w\)", "", x) for x in members_raw if not x.startswith("(")]
+        detail = " ".join(lines[i + 1:i + 3])
+        counts = re.search(r"\[(\d+)/(\d+)\]", detail)
+        status = re.search(r"\[([U_]+)\]", detail)
+        progress = re.search(r"(recovery|resync|reshape|check)\s*=\s*([\d.]+)%", detail)
+        degraded = failed or bool(status and "_" in status.group(1)) or bool(counts and counts.group(1) != counts.group(2))
+        arrays.append({
+            "name": name, "level": level, "state": f"{progress.group(1)} {progress.group(2)}%" if progress else state,
+            "devices": f"{counts.group(2)}/{counts.group(1)}" if counts else "", "status": f"[{status.group(1)}]" if status else "",
+            "degraded": degraded, "members": members, "rebuilding": bool(progress and progress.group(1) in ("recovery", "resync", "reshape")),
+        })
+    return arrays
+
+
 def ip_addresses():
     code, out = run(["ip", "-j", "-4", "addr"])
     ips = []
@@ -236,20 +306,29 @@ def model_name():
     return f"{vendor} {product}".strip() or platform.machine()
 
 
+def serial_number():
+    m = re.search(r"^Serial\s*:\s*(\S+)", read("/proc/cpuinfo"), re.M)
+    if m:
+        return m.group(1).lstrip("0") or m.group(1)
+    return read("/sys/class/dmi/id/product_serial").strip() or None
+
+
 def pending_updates(state):
     """apt is slow, so only re-check every 6 hours."""
     cached = state.get("updates")
     if cached and time.time() - cached.get("_ts", 0) < 6 * 3600:
         return {k: v for k, v in cached.items() if not k.startswith("_")}
-    result = {"pending": None, "checked_at": now_iso()}
+    result = {"pending": None, "titles": [], "checked_at": now_iso()}
     if os.path.exists("/usr/bin/apt"):
         code, out = run(["apt", "list", "--upgradable"], timeout=120)
         if code == 0:
-            result["pending"] = sum(1 for l in out.splitlines() if "/" in l and "upgradable" in l)
+            names = [l.split("/")[0] for l in out.splitlines() if "/" in l and "upgradable" in l]
+            result["pending"], result["titles"] = len(names), names[:50]
     elif os.path.exists("/usr/bin/dnf"):
         code, out = run(["dnf", "-q", "check-update"], timeout=180)
         if code in (0, 100):
-            result["pending"] = sum(1 for l in out.splitlines() if l.strip() and not l.startswith(" "))
+            names = [l.split()[0] for l in out.splitlines() if l.strip() and not l.startswith(" ")]
+            result["pending"], result["titles"] = len(names), names[:50]
     state["updates"] = {**result, "_ts": time.time()}
     return result
 
@@ -278,14 +357,48 @@ def boot_time():
     return None, int(up)
 
 
+# ---------------------------------------------------------------- network checks
+
+def probe_once(p):
+    """Ping (no port) or TCP connect (port). Returns (ok, latency_ms, error)."""
+    host = str(p["host"])
+    port = p.get("port")
+    if port:
+        start = time.time()
+        try:
+            with socket.create_connection((host, int(port)), timeout=3):
+                return True, round((time.time() - start) * 1000, 1), None
+        except OSError as e:
+            return False, None, (e.strerror or str(e))[:80]
+    code, out = run(["ping", "-c", "1", "-W", "2", host], timeout=6)
+    if code == 0:
+        m = re.search(r"time[=<]([\d.]+)", out)
+        return True, float(m.group(1)) if m else None, None
+    return False, None, "no reply" if code == 1 else "ping failed"
+
+
+def run_probes(probes, state):
+    fails = state.setdefault("probe_fails", {})
+    results = []
+    for p in probes[:25]:
+        name = str(p.get("name") or p["host"])[:60]
+        ok, ms, err = probe_once(p)
+        fails[name] = 0 if ok else fails.get(name, 0) + 1
+        results.append({"name": name, "target": f"{p['host']}:{p['port']}" if p.get("port") else p["host"],
+                        "ok": ok, "latency_ms": ms, "fails": fails[name], **({"error": err} if err else {})})
+    for stale in [k for k in fails if k not in {r["name"] for r in results}]:
+        del fails[stale]
+    return results
+
+
 # ---------------------------------------------------------------- checks
 
 def evaluate(dev, history, th):
     alerts = []
-    recent = [h["cpu"] for h in history[-th["cpu_samples"]:]]
+    recent = [h["cpu"] for h in history[-int(th["cpu_samples"]):]]
     if len(recent) >= th["cpu_samples"] and min(recent) >= th["cpu_percent"]:
         alerts.append({"check": "cpu", "severity": "warning",
-                       "message": f"CPU above {th['cpu_percent']}% for {th['cpu_samples']} consecutive check-ins"})
+                       "message": f"CPU above {th['cpu_percent']}% for {th['cpu_samples']} check-ins in a row"})
     if dev["memory"]["percent"] >= th["memory_percent"]:
         alerts.append({"check": "memory", "severity": "warning", "message": f"Memory at {dev['memory']['percent']}%"})
     for d in dev["disks"]:
@@ -301,13 +414,108 @@ def evaluate(dev, history, th):
     if t is not None and t >= th["temp_warn_c"]:
         alerts.append({"check": "temperature", "severity": "critical" if t >= th["temp_crit_c"] else "warning",
                        "message": f"CPU temperature {t}°C"})
+    pw = dev.get("power")
+    if pw and pw.get("under_voltage"):
+        alerts.append({"check": "power", "severity": "warning", "message": "Under-voltage detected — check the power supply / cable"})
+    elif pw and pw.get("throttled_now"):
+        alerts.append({"check": "power", "severity": "warning", "message": "CPU is being throttled (heat or power)"})
+    for r in dev.get("raid") or []:
+        if r["degraded"] and not r.get("rebuilding"):
+            alerts.append({"check": f"raid:{r['name']}", "severity": "critical",
+                           "message": f"RAID {r['name']} is degraded {r.get('status', '')} — a disk has failed or been removed".replace("  ", " ")})
+        elif r.get("rebuilding"):
+            alerts.append({"check": f"raid:{r['name']}", "severity": "warning", "message": f"RAID {r['name']} is rebuilding ({r['state']})"})
     for s in dev["services"]:
         if s["status"] != "active":
             alerts.append({"check": f"service:{s['name']}", "severity": "critical",
                            "message": f"Service {s['name']} is {s['status']}"})
+    for p in dev.get("probes") or []:
+        if not p["ok"] and p["fails"] >= th["probe_failures"]:
+            alerts.append({"check": f"probe:{p['name']}", "severity": "critical",
+                           "message": f"{p['name']} ({p['target']}) is not responding — {p['fails']} checks in a row"})
     if dev["reboot_required"] and dev["uptime_sec"] > th["reboot_days"] * 86400:
         alerts.append({"check": "reboot", "severity": "warning", "message": "Reboot required (pending updates)"})
     return alerts
+
+
+# ---------------------------------------------------------------- inventory + trend
+
+def collect_inventory(dev):
+    disks_hw = []
+    code, out = run(["lsblk", "-J", "-b", "-d", "-o", "NAME,SIZE,MODEL,TYPE,ROTA"])
+    if code == 0 and out:
+        try:
+            for b in json.loads(out).get("blockdevices", []):
+                if b.get("type") == "disk" and not str(b.get("name", "")).startswith(("loop", "zram", "ram")):
+                    disks_hw.append({"name": b["name"], "model": (b.get("model") or "").strip(), "size_gb": round(int(b.get("size") or 0) / 1e9, 1),
+                                     "type": "HDD" if str(b.get("rota")) in ("1", "True", "true") else "SSD"})
+        except ValueError:
+            pass
+    nics = []
+    for name in sorted(os.listdir("/sys/class/net")) if os.path.isdir("/sys/class/net") else []:
+        if name == "lo":
+            continue
+        nics.append({"name": name, "mac": read(f"/sys/class/net/{name}/address").strip(), "state": read(f"/sys/class/net/{name}/operstate").strip()})
+    software = []
+    if os.path.exists("/usr/bin/apt-mark"):
+        code, out = run(["apt-mark", "showmanual"], timeout=60)
+        names = out.split() if code == 0 else []
+        if names:
+            code, out = run(["dpkg-query", "-W", "-f=${Package}\t${Version}\n", *names[:400]], timeout=60)
+            for line in out.splitlines():
+                if "\t" in line:
+                    n, v = line.split("\t", 1)
+                    software.append({"name": n, "version": v})
+    elif os.path.exists("/usr/bin/rpm"):
+        code, out = run(["rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"], timeout=60)
+        software = [dict(zip(("name", "version"), l.split("\t", 1))) for l in out.splitlines()[:400] if "\t" in l]
+    rel = read("/etc/os-release")
+    vid = re.search(r'^VERSION_ID="?([^"\n]+)"?', rel, re.M)
+    install = None
+    try:
+        install = datetime.fromtimestamp(os.stat("/etc/machine-id").st_mtime, timezone.utc).strftime("%Y-%m-%d")
+    except OSError:
+        pass
+    return {
+        "id": dev["id"],
+        "hardware": {"manufacturer": read("/sys/class/dmi/id/sys_vendor").strip() or ("Raspberry Pi Ltd" if "Raspberry" in dev["model"] else ""),
+                     "model": dev["model"], "serial": serial_number(), "bios": read("/sys/class/dmi/id/bios_version").strip() or None,
+                     "cpu": dev["cpu"]["model"], "cores": dev["cpu"]["cores"], "memory_gb": round(dev["memory"]["total_mb"] / 1024, 1),
+                     "disks": disks_hw, "nics": nics},
+        "os": {"name": dev["os"], "version": vid.group(1) if vid else None, "kernel": dev.get("kernel"), "install_date": install},
+        "software": sorted(software, key=lambda s: s["name"]),
+        "software_count": len(software),
+    }
+
+
+def update_trend(state, dev):
+    day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    trend = state.get("disk_trend", [])
+    point = {"d": day, "v": {d["mount"]: d["percent"] for d in dev["disks"]}}
+    if trend and trend[-1]["d"] == day:
+        trend[-1] = point
+    else:
+        trend.append(point)
+    state["disk_trend"] = trend[-TREND_DAYS:]
+    return state["disk_trend"]
+
+
+def maybe_write_inventory(gh, dev, state):
+    """Collect at most every 24 h; write only if it changed or a week has passed."""
+    if time.time() - state.get("inventory_try", 0) < 24 * 3600:
+        return state.get("inventory_at")
+    state["inventory_try"] = time.time()
+    inv = collect_inventory(dev)
+    digest = hashlib.sha256(json.dumps(inv, sort_keys=True).encode()).hexdigest()
+    if digest == state.get("inventory_hash") and time.time() - state.get("inventory_written", 0) < 7 * 86400:
+        return state.get("inventory_at")
+    inv["collected_at"] = now_iso()
+    path = f"inventory/{dev['id']}.json"
+    _, sha = gh.read_text(path)
+    gh.write_text(path, json.dumps(inv, indent=2), f"Inventory {dev['id']}", sha)
+    state.update(inventory_hash=digest, inventory_written=time.time(), inventory_at=inv["collected_at"])
+    log(f"inventory written ({inv['software_count']} packages)")
+    return inv["collected_at"]
 
 
 # ---------------------------------------------------------------- jobs
@@ -341,7 +549,7 @@ def run_jobs(gh, cfg, device_id):
                 with open(path, "w") as fh:
                     fh.write(body)
                 os.chmod(path, 0o700)
-                timeout = int(cfg.get("job_timeout_sec", 300))
+                timeout = int(cfg.get("job_timeout_sec", 600))
                 try:
                     p = subprocess.run(["/bin/sh", path], capture_output=True, text=True, timeout=timeout)
                     output, code = (p.stdout + ("\n" + p.stderr if p.stderr else "")), p.returncode
@@ -375,10 +583,10 @@ def save_state(state):
     os.replace(tmp, os.path.join(STATE_DIR, "state.json"))
 
 
-def collect(cfg, state):
+def collect(cfg, state, policy):
     boot, uptime = boot_time()
     mem = memory()
-    th = {**DEFAULT_THRESHOLDS, **cfg.get("thresholds", {})}
+    th = policy["thresholds"]
     dev = {
         "id": cfg["device_id"],
         "hostname": socket.gethostname(),
@@ -387,6 +595,7 @@ def collect(cfg, state):
         "os": os_name(),
         "kernel": platform.release(),
         "model": model_name(),
+        "serial": serial_number(),
         "agent_version": VERSION,
         "last_seen": now_iso(),
         "boot_time": boot,
@@ -398,11 +607,16 @@ def collect(cfg, state):
         "disks": disks(),
         "network": {"ips": ip_addresses()},
         "temperature_c": temperature(),
+        "power": pi_power(),
+        "raid": parse_mdstat(read("/proc/mdstat")) or None,
         "updates": pending_updates(state),
         "reboot_required": os.path.exists("/var/run/reboot-required"),
-        "services": services(cfg.get("watch_services", [])),
+        "services": services(policy["services"]),
+        "probes": run_probes(policy["probes"], state),
         "security": None,
         "allow_jobs": bool(cfg.get("allow_jobs")),
+        "source": cfg.get("source"),
+        "policy": {"thresholds": th, "services": policy["services"], "probes": [p.get("name") or p["host"] for p in policy["probes"]]},
     }
     history = state.get("history", [])
     history.append({"t": dev["last_seen"], "cpu": dev["cpu"]["percent"], "mem": mem["percent"],
@@ -410,6 +624,7 @@ def collect(cfg, state):
     history = history[-HISTORY_POINTS:]
     state["history"] = history
     dev["history"] = history
+    dev["disk_trend"] = update_trend(state, dev)
     dev["alerts"] = evaluate(dev, history, th)
     return dev
 
@@ -421,12 +636,27 @@ def main():
     if not cfg.get("device_id"):
         cfg["device_id"] = socket.gethostname().upper()
     state = load_state()
-    dev = collect(cfg, state)
+    gh = None if dry else GitHub(cfg["repo"], cfg["token"])
+    repo_cfg = None
+    if gh:
+        try:
+            text, _ = gh.read_text("config.json")
+            repo_cfg = json.loads(text) if text else {}
+            state["repo_cfg"] = repo_cfg
+        except (RuntimeError, ValueError, OSError) as e:
+            log(f"using cached settings ({e})")
+            repo_cfg = state.get("repo_cfg")
+    policy = merge_policy(cfg, repo_cfg, cfg["device_id"], cfg.get("client"))
+    dev = collect(cfg, state, policy)
     if dry:
         print(json.dumps(dev, indent=2))
         save_state(state)
         return 0
-    gh = GitHub(cfg["repo"], cfg["token"])
+    try:
+        dev["inventory_at"] = maybe_write_inventory(gh, dev, state)
+    except (RuntimeError, OSError) as e:
+        log(f"inventory skipped: {e}")
+        dev["inventory_at"] = state.get("inventory_at")
     path = f"devices/{cfg['device_id']}.json"
     _, sha = gh.read_text(path)
     gh.write_text(path, json.dumps(dev, indent=2), f"Check-in {cfg['device_id']}", sha)

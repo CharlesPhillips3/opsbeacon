@@ -7,15 +7,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - name: Unit tests (JS + Python)
+      - name: Unit, parity and consistency tests (JS + Python)
         run: npm test
+      - name: JS syntax
+        run: for f in docs/js/*.js docs/js/views/*.js docs/sw.js; do node --check "$f" || exit 1; done
       - name: Shell syntax
-        run: sh -n agents/linux/install.sh && sh -n agents/linux/uninstall.sh && sh -n tools/setup-data-repo.sh
+        run: for f in agents/linux/*.sh tools/*.sh data-template/scripts/linux/*.sh; do sh -n "$f" || exit 1; done
       - name: PowerShell syntax
         shell: pwsh
         run: |
           $bad = 0
-          Get-ChildItem agents/windows/*.ps1 | ForEach-Object {
+          Get-ChildItem agents/windows/*.ps1, data-template/scripts/windows/*.ps1 | ForEach-Object {
             $errs = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errs)
             if ($errs) { $bad++; $errs | ForEach-Object { Write-Error "$($_.Extent.File):$($_.Extent.StartLineNumber) $($_.Message)" } }

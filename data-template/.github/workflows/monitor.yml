@@ -3,8 +3,9 @@ name: OpsBeacon monitor
 # Opens/closes alert tickets from agent check-ins and flags SLA breaches.
 on:
   schedule:
-    # Every 30 min keeps a private repo inside the free 2,000 Actions minutes/month
-    # (each run bills as 1 minute). On GitHub Pro (3,000 min) "*/20" also fits.
+    # Each run bills as 1 Linux minute. Every 30 min is about 1,440 minutes (~$8.60)
+    # a month, inside GitHub Free's $12 monthly Actions allowance (Dec 2026).
+    # If your other private repos use Actions too, switch to hourly: "0 * * * *"
     - cron: "*/30 * * * *"
   workflow_dispatch:
 

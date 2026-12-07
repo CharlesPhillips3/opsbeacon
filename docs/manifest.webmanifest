@@ -1,0 +1,20 @@
+{
+  "name": "OpsBeacon — service desk + device monitoring",
+  "short_name": "OpsBeacon",
+  "description": "Help desk tickets and device monitoring that run on GitHub.",
+  "start_url": "./#/home",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1120",
+  "theme_color": "#0b1120",
+  "icons": [
+    { "src": "img/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "img/icon-512.png", "sizes": "512x512", "type": "image/png" },
+    { "src": "img/icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ],
+  "shortcuts": [
+    { "name": "New ticket", "url": "./#/new" },
+    { "name": "My tickets", "url": "./#/tickets?view=mine" },
+    { "name": "Devices", "url": "./#/devices" }
+  ]
+}

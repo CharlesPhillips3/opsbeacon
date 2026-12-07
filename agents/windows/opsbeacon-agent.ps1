@@ -7,13 +7,16 @@
   Works on the built-in Windows PowerShell 5.1 - nothing extra to install.
 
   Each run:
-    1. Collects health: CPU, memory, disks, uptime, IPs, logged-in user,
-       Defender + firewall state, pending reboot, pending Windows updates (cached 6h),
-       watched services.
-    2. Evaluates checks against thresholds -> alerts.
-    3. Writes devices/<id>.json to the data repo (keeps ~4h of history).
-    4. If AllowJobs is on, runs queued jobs from jobs/<id>/ using scripts from
-       scripts/windows/ in the same repo and writes results back.
+    1. Reads its monitoring settings (thresholds, watched services, network checks)
+       from config.json in the data repo - managed from the OpsBeacon console.
+    2. Collects health: CPU, memory, disks + disk health, uptime, IPs, signed-in user,
+       antivirus (Defender or third-party), firewall, BitLocker, pending reboot,
+       pending Windows updates with names (cached 6h), watched services, network checks.
+    3. Evaluates checks against thresholds -> alerts.
+    4. Writes devices/<id>.json (4 h of metrics + 30-day disk trend).
+    5. Once a day writes inventory/<id>.json (hardware + installed software).
+    6. If AllowJobs is on, runs queued jobs from jobs/<id>/ using scripts from
+       scripts/windows/ in the same repo and writes the results back.
 
   Config: C:\ProgramData\OpsBeacon\config.json (ACL: SYSTEM + Administrators only).
 #>
@@ -24,11 +27,14 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '1.0.0'
+$Version = '2.0.0'
 $StateDir = Split-Path $ConfigPath
 $StatePath = Join-Path $StateDir 'state.json'
 $LogPath = Join-Path $StateDir 'agent.log'
 $HistoryPoints = 48
+$TrendDays = 30
+$DefaultThresholds = @{ cpu_percent = 90; cpu_samples = 3; memory_percent = 95; disk_warn_percent = 85; disk_crit_percent = 92;
+  temp_warn_c = 75; temp_crit_c = 82; reboot_days = 7; av_signature_days = 3; probe_failures = 2 }
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 function Write-Log([string]$msg) {
@@ -42,6 +48,13 @@ function Write-Log([string]$msg) {
 
 function Get-IsoNow { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
 
+function ConvertTo-Hash($o) {
+  if ($o -is [hashtable]) { return $o }
+  $h = @{}
+  if ($o) { $o.PSObject.Properties | ForEach-Object { $h[$_.Name] = $_.Value } }
+  return $h
+}
+
 # ------------------------------------------------------------------ GitHub API
 function Invoke-GitHub {
   param([string]$Method, [string]$Path, $Body = $null, [switch]$Allow404)
@@ -54,7 +67,7 @@ function Invoke-GitHub {
   $uri = "https://api.github.com$Path"
   try {
     if ($null -ne $Body) {
-      $json = $Body | ConvertTo-Json -Depth 10 -Compress
+      $json = $Body | ConvertTo-Json -Depth 12 -Compress
       return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers -Body ([Text.Encoding]::UTF8.GetBytes($json)) -ContentType 'application/json; charset=utf-8' -UseBasicParsing
     }
     return Invoke-RestMethod -Method $Method -Uri $uri -Headers $headers -UseBasicParsing
@@ -62,7 +75,9 @@ function Invoke-GitHub {
     $code = $null
     if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
     if ($Allow404 -and $code -eq 404) { return $null }
-    throw "GitHub $code on $Method ${Path}: $($_.Exception.Message)"
+    $hint = ''
+    if ($code -eq 401) { $hint = ' (the agent token was rejected - it may have expired or been deleted)' }
+    throw "GitHub $code on $Method ${Path}${hint}: $($_.Exception.Message)"
   }
 }
 
@@ -86,6 +101,32 @@ function Write-RepoText([string]$Path, [string]$Text, [string]$Message, [string]
       Invoke-GitHub -Method PUT -Path "/repos/$($script:Config.repo)/contents/$Path" -Body $body | Out-Null
     } else { throw }
   }
+}
+
+# ------------------------------------------------------------------ central settings
+function Merge-Policy($local, $repoCfg, [string]$deviceId, [string]$client) {
+  $th = @{}
+  foreach ($k in $DefaultThresholds.Keys) { $th[$k] = $DefaultThresholds[$k] }
+  $apply = { param($obj) if ($obj) { $obj.PSObject.Properties | ForEach-Object { $th[$_.Name] = $_.Value } } }
+  & $apply $local.thresholds
+  $pol = $null; $cl = $null; $own = $null
+  if ($repoCfg) { $pol = $repoCfg.policy }
+  if ($pol) {
+    & $apply $pol.thresholds
+    if ($pol.clients -and $client) { $cl = $pol.clients.$client }
+    if ($pol.devices) { $own = $pol.devices.$deviceId }
+  }
+  if ($cl) { & $apply $cl.thresholds }
+  if ($own) { & $apply $own.thresholds }
+  $svc = New-Object System.Collections.ArrayList
+  $add = { param($list) foreach ($s in @($list)) { if ($s -and -not $svc.Contains([string]$s)) { [void]$svc.Add([string]$s) } } }
+  & $add $local.watch_services
+  if ($pol -and $pol.watch_services) { & $add $pol.watch_services.windows }
+  if ($cl -and $cl.watch_services) { & $add $cl.watch_services.windows }
+  if ($own) { & $add $own.watch_services }
+  $probes = @()
+  if ($own -and $own.probes) { $probes = @($own.probes | Where-Object { $_.host -and ("$($_.host)" -match '^[A-Za-z0-9.:_-]{1,253}$') }) }
+  return [pscustomobject]@{ thresholds = $th; services = @($svc); probes = $probes }
 }
 
 # ------------------------------------------------------------------ collectors
@@ -112,6 +153,17 @@ function Get-Disks {
   }
 }
 
+function Get-DiskHealth {
+  $out = @()
+  try {
+    $out += @(Get-PhysicalDisk -ErrorAction Stop | ForEach-Object {
+        [ordered]@{ name = "$($_.FriendlyName)".Trim(); media = "$($_.MediaType)"; health = "$($_.HealthStatus)"; size_gb = [math]::Round($_.Size / 1e9, 1) } })
+    $out += @(Get-VirtualDisk -ErrorAction SilentlyContinue | ForEach-Object {
+        [ordered]@{ name = "Storage space $($_.FriendlyName)"; media = 'Virtual'; health = "$($_.HealthStatus)"; size_gb = [math]::Round($_.Size / 1e9, 1) } })
+  } catch { }
+  return $out
+}
+
 function Get-Ips {
   try {
     @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
@@ -136,40 +188,111 @@ function Test-PendingReboot {
 }
 
 function Get-PendingUpdates($state) {
-  # The Windows Update COM search is slow, so only run it every 6 hours.
-  if ($state.updates -and ((Get-Date) - [datetime]$state.updates._ts).TotalHours -lt 6) {
-    return [ordered]@{ pending = $state.updates.pending; checked_at = $state.updates.checked_at }
+  # The Windows Update search is slow, so only run it every 6 hours.
+  $cached = $state.updates
+  if ($cached -and $cached._ts) {
+    try {
+      if (((Get-Date) - [datetime]$cached._ts).TotalHours -lt 6) {
+        $t = @()
+        if ($cached.titles) { $t = @($cached.titles) }
+        return [ordered]@{ pending = $cached.pending; titles = $t; checked_at = $cached.checked_at }
+      }
+    } catch { }
   }
-  $pending = $null
+  $pending = $null; $titles = @()
   try {
     $searcher = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher()
-    $pending = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'").Updates.Count
+    $res = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Software'")
+    $pending = $res.Updates.Count
+    $titles = @($res.Updates | Select-Object -First 30 | ForEach-Object { "$($_.Title)" })
   } catch { Write-Log "update scan failed: $($_.Exception.Message)" }
   $now = Get-IsoNow
-  $state.updates = [ordered]@{ pending = $pending; checked_at = $now; _ts = (Get-Date).ToString('o') }
-  return [ordered]@{ pending = $pending; checked_at = $now }
+  $state.updates = [ordered]@{ pending = $pending; titles = $titles; checked_at = $now; _ts = (Get-Date).ToString('o') }
+  return [ordered]@{ pending = $pending; titles = $titles; checked_at = $now }
 }
 
 function Get-Security {
-  $av = $null; $fw = $null
-  try { $mp = Get-MpComputerStatus -ErrorAction Stop; $av = [bool]($mp.AntivirusEnabled -and $mp.RealTimeProtectionEnabled) } catch { }
+  $defender = $null; $sigAge = $null; $fw = $null; $bl = $null
+  $others = New-Object System.Collections.ArrayList
+  try {
+    $mp = Get-MpComputerStatus -ErrorAction Stop
+    $defender = [bool]($mp.AntivirusEnabled -and $mp.RealTimeProtectionEnabled)
+    $sigAge = [int]$mp.AntivirusSignatureAge
+  } catch { }
+  try {
+    # Third-party antivirus registered with Windows Security Center (workstations only).
+    foreach ($p in @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -ErrorAction Stop)) {
+      if ("$($p.displayName)" -match 'Defender') { continue }
+      $hex = '{0:x6}' -f [int]$p.productState
+      [void]$others.Add([pscustomobject]@{ name = "$($p.displayName)"; enabled = ($hex.Substring(2, 2) -eq '10' -or $hex.Substring(2, 2) -eq '11') })
+    }
+  } catch { }
+  $thirdParty = @($others | Where-Object { $_.enabled }).Count -gt 0
+  $av = $defender
+  if ($thirdParty) { $av = $true }
   try { $fw = [bool](@(Get-NetFirewallProfile -ErrorAction Stop | Where-Object { $_.Enabled }).Count -eq 3) } catch { }
-  [ordered]@{ av_enabled = $av; firewall_enabled = $fw }
+  try { $bl = "$((Get-BitLockerVolume -MountPoint $env:SystemDrive -ErrorAction Stop).ProtectionStatus)" } catch { }
+  return [ordered]@{
+    av_enabled = $av; defender_enabled = $defender; third_party_av = $thirdParty
+    av_products = @($others | ForEach-Object { $_.name }); av_signature_age_days = $sigAge
+    firewall_enabled = $fw; bitlocker = $bl
+  }
 }
 
 function Get-WatchedServices($names) {
   foreach ($n in $names) {
     $s = Get-Service -Name $n -ErrorAction SilentlyContinue
-    [ordered]@{ name = $n; status = $(if ($s) { "$($s.Status)".ToLower() } else { 'not installed' }) }
+    $st = 'not installed'
+    if ($s) { $st = "$($s.Status)".ToLower() }
+    [ordered]@{ name = $n; status = $st }
   }
+}
+
+# ------------------------------------------------------------------ network checks
+function Test-Probe($p) {
+  $target = "$($p.host)"
+  if ($p.port) {
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+      $sw = [Diagnostics.Stopwatch]::StartNew()
+      $task = $c.ConnectAsync($target, [int]$p.port)
+      if ($task.Wait(3000) -and $c.Connected) { return @($true, [math]::Round($sw.Elapsed.TotalMilliseconds, 1), $null) }
+      return @($false, $null, 'timed out')
+    } catch { return @($false, $null, 'connection refused') } finally { $c.Close() }
+  }
+  try {
+    $r = (New-Object System.Net.NetworkInformation.Ping).Send($target, 2000)
+    if ($r.Status -eq 'Success') { return @($true, [double]$r.RoundtripTime, $null) }
+    return @($false, $null, "$($r.Status)")
+  } catch { return @($false, $null, 'name not found') }
+}
+
+function Invoke-Probes($probes, $state) {
+  $fails = ConvertTo-Hash $state.probe_fails
+  $results = @()
+  foreach ($p in @($probes | Select-Object -First 25)) {
+    $name = "$($p.name)"
+    if (-not $name) { $name = "$($p.host)" }
+    $r = Test-Probe $p
+    if ($r[0]) { $fails[$name] = 0 } else { $fails[$name] = [int]$fails[$name] + 1 }
+    $target = "$($p.host)"
+    if ($p.port) { $target = "$($p.host):$($p.port)" }
+    $item = [ordered]@{ name = $name; target = $target; ok = [bool]$r[0]; latency_ms = $r[1]; fails = [int]$fails[$name] }
+    if ($r[2]) { $item.error = $r[2] }
+    $results += $item
+  }
+  $keep = @{}
+  foreach ($r in $results) { $keep[$r.name] = $fails[$r.name] }
+  $state.probe_fails = $keep
+  return $results
 }
 
 # ------------------------------------------------------------------ checks
 function Get-Alerts($dev, $history, $th) {
   $alerts = New-Object System.Collections.ArrayList
-  $recent = @($history | Select-Object -Last $th.cpu_samples | ForEach-Object { $_.cpu })
+  $recent = @($history | Select-Object -Last ([int]$th.cpu_samples) | ForEach-Object { $_.cpu })
   if ($recent.Count -ge $th.cpu_samples -and ($recent | Measure-Object -Minimum).Minimum -ge $th.cpu_percent) {
-    [void]$alerts.Add([ordered]@{ check = 'cpu'; severity = 'warning'; message = "CPU above $($th.cpu_percent)% for $($th.cpu_samples) consecutive check-ins" })
+    [void]$alerts.Add([ordered]@{ check = 'cpu'; severity = 'warning'; message = "CPU above $($th.cpu_percent)% for $($th.cpu_samples) check-ins in a row" })
   }
   if ($dev.memory.percent -ge $th.memory_percent) {
     [void]$alerts.Add([ordered]@{ check = 'memory'; severity = 'warning'; message = "Memory at $($dev.memory.percent)%" })
@@ -179,8 +302,13 @@ function Get-Alerts($dev, $history, $th) {
     if ($d.percent -ge $th.disk_crit_percent) { $sev = 'critical' } elseif ($d.percent -ge $th.disk_warn_percent) { $sev = 'warning' }
     if ($sev) { [void]$alerts.Add([ordered]@{ check = "disk:$($d.mount)"; severity = $sev; message = "Disk $($d.mount) is $([math]::Round($d.percent))% full ($($d.free_gb) GB free)" }) }
   }
+  foreach ($h in $dev.disk_health) {
+    if ($h.health -and $h.health -ne 'Healthy') { [void]$alerts.Add([ordered]@{ check = "disk-health:$($h.name)"; severity = 'critical'; message = "Disk $($h.name) health is $($h.health) - back up and plan a replacement" }) }
+  }
   if ($dev.security.av_enabled -eq $false) {
     [void]$alerts.Add([ordered]@{ check = 'av'; severity = 'critical'; message = 'Microsoft Defender real-time protection is OFF' })
+  } elseif ($dev.security.defender_enabled -and -not $dev.security.third_party_av -and $null -ne $dev.security.av_signature_age_days -and $dev.security.av_signature_age_days -gt $th.av_signature_days) {
+    [void]$alerts.Add([ordered]@{ check = 'av-signatures'; severity = 'warning'; message = "Defender definitions are $($dev.security.av_signature_age_days) days old" })
   }
   if ($dev.security.firewall_enabled -eq $false) {
     [void]$alerts.Add([ordered]@{ check = 'firewall'; severity = 'warning'; message = 'Windows Firewall is off on one or more profiles' })
@@ -188,10 +316,73 @@ function Get-Alerts($dev, $history, $th) {
   foreach ($s in $dev.services) {
     if ($s.status -ne 'running') { [void]$alerts.Add([ordered]@{ check = "service:$($s.name)"; severity = 'critical'; message = "Service $($s.name) is $($s.status)" }) }
   }
+  foreach ($p in $dev.probes) {
+    if (-not $p.ok -and $p.fails -ge $th.probe_failures) { [void]$alerts.Add([ordered]@{ check = "probe:$($p.name)"; severity = 'critical'; message = "$($p.name) ($($p.target)) is not responding - $($p.fails) checks in a row" }) }
+  }
   if ($dev.reboot_required -and $dev.uptime_sec -gt ($th.reboot_days * 86400)) {
     [void]$alerts.Add([ordered]@{ check = 'reboot'; severity = 'warning'; message = "Reboot pending; up $([math]::Floor($dev.uptime_sec / 86400)) days" })
   }
   return $alerts.ToArray()
+}
+
+# ------------------------------------------------------------------ inventory + disk trend
+function Get-Inventory($dev) {
+  $keys = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+  $sw = @(Get-ItemProperty $keys -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } |
+    Sort-Object DisplayName -Unique | Select-Object -First 600 | ForEach-Object {
+      [ordered]@{ name = "$($_.DisplayName)".Trim(); version = "$($_.DisplayVersion)"; publisher = "$($_.Publisher)" } })
+  $cs = Get-CimInstance Win32_ComputerSystem
+  $bios = Get-CimInstance Win32_BIOS
+  $os = Get-CimInstance Win32_OperatingSystem
+  $disks = @(Get-CimInstance Win32_DiskDrive | ForEach-Object {
+      [ordered]@{ name = ($_.DeviceID -replace '^\\\\\.\\', ''); model = "$($_.Model)".Trim(); size_gb = [math]::Round($_.Size / 1e9, 1); type = "$($_.MediaType)" } })
+  $nics = @()
+  try { $nics = @(Get-NetAdapter -Physical -ErrorAction Stop | ForEach-Object { [ordered]@{ name = $_.Name; mac = $_.MacAddress; state = "$($_.Status)" } }) } catch { }
+  $installed = $null
+  try { $installed = $os.InstallDate.ToString('yyyy-MM-dd') } catch { }
+  return [ordered]@{
+    id       = $dev.id
+    hardware = [ordered]@{ manufacturer = "$($cs.Manufacturer)"; model = "$($cs.Model)"; serial = "$($bios.SerialNumber)"; bios = "$($bios.SMBIOSBIOSVersion)"
+      cpu = $dev.cpu.model; cores = $dev.cpu.cores; memory_gb = [math]::Round($cs.TotalPhysicalMemory / 1GB, 1); disks = $disks; nics = $nics }
+    os       = [ordered]@{ name = $dev.os; version = "$($os.Version)"; build = "$($os.BuildNumber)"; install_date = $installed }
+    software = $sw
+    software_count = $sw.Count
+  }
+}
+
+function Update-Trend($state, $dev) {
+  $day = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+  $v = [ordered]@{}
+  foreach ($d in $dev.disks) { $v[$d.mount] = $d.percent }
+  $trend = @()
+  if ($state.disk_trend) { $trend = @($state.disk_trend | Where-Object { $_.d -ne $day }) }
+  $trend += [ordered]@{ d = $day; v = $v }
+  $trend = @($trend | Select-Object -Last $TrendDays)
+  $state.disk_trend = $trend
+  return $trend
+}
+
+function Write-InventoryIfDue($dev, $state) {
+  $now = Get-Date
+  if ($state.inventory_try) { try { if (($now - [datetime]$state.inventory_try).TotalHours -lt 24) { return $state.inventory_at } } catch { } }
+  $state.inventory_try = $now.ToString('o')
+  $inv = Get-Inventory $dev
+  $json = $inv | ConvertTo-Json -Depth 6 -Compress
+  $hash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($json))) -replace '-', ''
+  $recent = $false
+  if ($state.inventory_written) { try { $recent = (($now - [datetime]$state.inventory_written).TotalDays -lt 7) } catch { } }
+  if ($hash -eq $state.inventory_hash -and $recent) { return $state.inventory_at }
+  $inv.collected_at = Get-IsoNow
+  $path = "inventory/$($dev.id).json"
+  $existing = Read-RepoText $path
+  $sha = $null
+  if ($existing) { $sha = $existing.Sha }
+  Write-RepoText $path ($inv | ConvertTo-Json -Depth 6) "Inventory $($dev.id)" $sha
+  $state.inventory_hash = $hash
+  $state.inventory_written = $now.ToString('o')
+  $state.inventory_at = $inv.collected_at
+  Write-Log "inventory written ($($inv.software_count) programs)"
+  return $inv.collected_at
 }
 
 # ------------------------------------------------------------------ jobs
@@ -218,7 +409,8 @@ function Invoke-Jobs($deviceId) {
         Write-Log "running job $($job.id) ($scriptName)"
         $tmp = Join-Path $StateDir "job-$([guid]::NewGuid().ToString('N')).ps1"
         Set-Content -Path $tmp -Value $src.Text -Encoding UTF8
-        $timeout = if ($script:Config.job_timeout_sec) { [int]$script:Config.job_timeout_sec } else { 300 }
+        $timeout = 600
+        if ($script:Config.job_timeout_sec) { $timeout = [int]$script:Config.job_timeout_sec }
         $outFile = "$tmp.out"; $errFile = "$tmp.err"
         $p = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
           -ArgumentList '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', "`"$tmp`"" `
@@ -234,7 +426,9 @@ function Invoke-Jobs($deviceId) {
         Remove-Item $tmp, $outFile, $errFile -Force -ErrorAction SilentlyContinue
         if ($null -eq $text) { $text = '' }
         if ($text.Length -gt 20000) { $text = $text.Substring($text.Length - 20000) }
-        $out.status = $(if ($code -eq 0) { 'done' } else { 'failed' }); $out.exit_code = $code; $out.output = $text
+        $st = 'failed'
+        if ($code -eq 0) { $st = 'done' }
+        $out.status = $st; $out.exit_code = $code; $out.output = $text
       }
     }
     $out.finished_at = Get-IsoNow
@@ -248,15 +442,23 @@ function Invoke-Jobs($deviceId) {
 # ------------------------------------------------------------------ main
 try {
   $script:Config = Get-Content $ConfigPath -Raw | ConvertFrom-Json
-  $deviceId = if ($Config.device_id) { $Config.device_id } else { $env:COMPUTERNAME.ToUpper() }
+  $deviceId = $env:COMPUTERNAME.ToUpper()
+  if ($Config.device_id) { $deviceId = "$($Config.device_id)" }
 
   $state = @{}
   if (Test-Path $StatePath) {
     try { (Get-Content $StatePath -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $state[$_.Name] = $_.Value } } catch { }
   }
 
-  $th = @{ cpu_percent = 90; cpu_samples = 3; memory_percent = 95; disk_warn_percent = 85; disk_crit_percent = 92; reboot_days = 7 }
-  if ($Config.thresholds) { $Config.thresholds.PSObject.Properties | ForEach-Object { $th[$_.Name] = $_.Value } }
+  $repoCfg = $null
+  if (-not $DryRun) {
+    try {
+      $f = Read-RepoText 'config.json'
+      if ($f) { $repoCfg = $f.Text | ConvertFrom-Json; $state.repo_cfg = $repoCfg }
+    } catch { Write-Log "using cached settings: $($_.Exception.Message)"; $repoCfg = $state.repo_cfg }
+  }
+  $policy = Merge-Policy $Config $repoCfg $deviceId "$($Config.client)"
+  $th = $policy.thresholds
 
   $os = Get-CimInstance Win32_OperatingSystem
   $cs = Get-CimInstance Win32_ComputerSystem
@@ -266,6 +468,8 @@ try {
   $freeMb = [math]::Round($os.FreePhysicalMemory / 1024)
   $osName = "$($os.Caption)".Replace('Microsoft ', '')
   try { $dv = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop).DisplayVersion; if ($dv) { $osName = "$osName $dv" } } catch { }
+  $user = $null
+  if ($cs.UserName) { $user = ($cs.UserName -split '\\')[-1] }
 
   $dev = [ordered]@{
     id              = $deviceId
@@ -275,22 +479,28 @@ try {
     os              = $osName
     os_build        = $os.BuildNumber
     model           = "$($cs.Manufacturer) $($cs.Model)".Trim()
-    serial          = (Get-CimInstance Win32_BIOS).SerialNumber
+    serial          = "$((Get-CimInstance Win32_BIOS).SerialNumber)"
     agent_version   = $Version
     last_seen       = Get-IsoNow
     boot_time       = $boot.ToString('yyyy-MM-ddTHH:mm:ssZ')
     uptime_sec      = [int]((Get-Date).ToUniversalTime() - $boot).TotalSeconds
-    logged_in_user  = $(if ($cs.UserName) { ($cs.UserName -split '\\')[-1] } else { $null })
+    logged_in_user  = $user
     cpu             = [ordered]@{ model = "$($cpu.Name)".Trim(); cores = [int]$cs.NumberOfLogicalProcessors; percent = Get-CpuPercent }
     memory          = [ordered]@{ total_mb = $totalMb; used_mb = $totalMb - $freeMb; percent = [math]::Round(100 * ($totalMb - $freeMb) / $totalMb, 1) }
     disks           = @(Get-Disks)
+    disk_health     = @(Get-DiskHealth)
     network         = [ordered]@{ ips = @(Get-Ips) }
     temperature_c   = $null
+    power           = $null
+    raid            = $null
     updates         = Get-PendingUpdates $state
     reboot_required = Test-PendingReboot
-    services        = @(Get-WatchedServices @($Config.watch_services | Where-Object { $_ }))
+    services        = @(Get-WatchedServices @($policy.services))
+    probes          = @(Invoke-Probes $policy.probes $state)
     security        = Get-Security
     allow_jobs      = [bool]$Config.allow_jobs
+    source          = $Config.source
+    policy          = [ordered]@{ thresholds = $th; services = @($policy.services); probes = @($policy.probes | ForEach-Object { "$($_.name)" }) }
   }
 
   $history = @()
@@ -300,22 +510,25 @@ try {
   $history = @($history | Select-Object -Last $HistoryPoints)
   $state.history = $history
   $dev.history = $history
+  $dev.disk_trend = @(Update-Trend $state $dev)
   $dev.alerts = @(Get-Alerts $dev $history $th)
 
-  $json = $dev | ConvertTo-Json -Depth 6
   if ($DryRun) {
-    $json
+    $dev | ConvertTo-Json -Depth 8
   } else {
+    try { $dev.inventory_at = Write-InventoryIfDue $dev $state } catch { Write-Log "inventory skipped: $($_.Exception.Message)"; $dev.inventory_at = $state.inventory_at }
     $path = "devices/$deviceId.json"
     $existing = Read-RepoText $path
-    Write-RepoText $path $json "Check-in $deviceId" $(if ($existing) { $existing.Sha } else { $null })
+    $sha = $null
+    if ($existing) { $sha = $existing.Sha }
+    Write-RepoText $path ($dev | ConvertTo-Json -Depth 8) "Check-in $deviceId" $sha
     Write-Log "checked in: cpu $($dev.cpu.percent)% mem $($dev.memory.percent)% alerts $($dev.alerts.Count)"
     if ($Config.allow_jobs) {
       $n = Invoke-Jobs $deviceId
       if ($n) { Write-Log "ran $n job(s)" }
     }
   }
-  $state | ConvertTo-Json -Depth 6 | Set-Content -Path $StatePath -Encoding UTF8
+  $state | ConvertTo-Json -Depth 12 | Set-Content -Path $StatePath -Encoding UTF8
   exit 0
 } catch {
   Write-Log "error: $($_.Exception.Message)"

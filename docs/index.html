@@ -2,43 +2,63 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OpsBeacon — PSA + RMM on GitHub</title>
-  <meta name="description" content="Open-source service desk (PSA) and remote monitoring (RMM) that runs entirely on GitHub: Issues for tickets, Actions for monitoring, Pages for the console.">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>OpsBeacon — Service desk + device monitoring on GitHub</title>
+  <meta name="description" content="Open-source help desk (PSA) and remote monitoring (RMM) that runs entirely on GitHub: Issues for tickets, Actions for monitoring, Pages for the console.">
+  <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f3f5fa" media="(prefers-color-scheme: light)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="OpsBeacon">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="img/logo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="img/apple-touch-icon.png">
   <link rel="stylesheet" href="css/app.css">
+  <script>
+    // Apply the saved theme before first paint (no flash).
+    (function () {
+      var t = 'auto';
+      try { t = localStorage.getItem('ob.theme') || 'auto'; } catch (e) {}
+      if (t === 'auto') t = window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', t);
+    })();
+  </script>
 </head>
 <body>
+  <a class="sr-only" href="#view">Skip to content</a>
   <div class="shell">
-    <aside class="side">
-      <a class="brand" href="#/dashboard"><img src="img/logo.svg" alt="" width="28" height="28"><span>Ops<b>Beacon</b></span></a>
-      <nav class="nav">
-        <span class="nav-h">Service desk</span>
-        <a data-nav="dashboard" href="#/dashboard"><i>◧</i>Dashboard</a>
-        <a data-nav="tickets" href="#/tickets"><i>☰</i>Tickets</a>
-        <a data-nav="clients" href="#/clients"><i>◫</i>Clients</a>
-        <a data-nav="time" href="#/time"><i>◷</i>Time &amp; Billing</a>
-        <a data-nav="kb" href="#/kb"><i>❏</i>Knowledge Base</a>
-        <span class="nav-h">Monitoring</span>
-        <a data-nav="devices" href="#/devices"><i>▣</i>Devices</a>
-        <span class="nav-h">Admin</span>
-        <a data-nav="settings" href="#/settings"><i>⚙</i>Settings</a>
-      </nav>
-      <div class="side-foot"><div id="me" class="me"></div><a class="small muted" href="https://github.com/hardwaremack-prog/opsbeacon" target="_blank" rel="noopener">Source on GitHub ↗</a></div>
+    <aside class="side" aria-label="Main navigation">
+      <a class="brand" href="#/home"><img src="img/logo.svg" alt="" width="30" height="30"><span>Ops<b>Beacon</b></span></a>
+      <nav class="nav" id="nav"></nav>
+      <div class="side-foot">
+        <div id="me" class="me"></div>
+        <div class="tiny faint" id="version"></div>
+      </div>
     </aside>
     <main>
-      <div class="top">
-        <input id="search" type="search" placeholder="Search tickets…  (Enter)" aria-label="Search tickets">
-        <span id="mode"></span>
-        <button id="refresh" class="btn small" title="Reload data from GitHub">⟳ Refresh</button>
-      </div>
-      <div id="demo-banner" class="demo-banner" hidden>
-        You're exploring <strong>demo data</strong> — all companies and devices are fictional and changes aren't saved.
-        <a href="#/settings">Connect your own GitHub repo →</a>
-      </div>
-      <div id="view"></div>
+      <header class="top">
+        <a class="only-mobile" href="#/home" aria-label="Home"><img src="img/logo.svg" alt="" width="30" height="30"></a>
+        <div class="search-wrap" role="search">
+          <svg class="ic" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <input id="search" type="search" placeholder="Search tickets, devices, clients…" aria-label="Search everything" autocomplete="off">
+          <kbd>/</kbd>
+          <div id="search-results" class="search-results" hidden></div>
+        </div>
+        <a id="timer-chip" class="timer-chip" hidden></a>
+        <span id="mode" class="mode"></span>
+        <button id="refresh" class="icon-btn" title="Reload data from GitHub (R)" aria-label="Refresh"></button>
+        <button id="theme-btn" class="icon-btn hide-mobile" title="Theme: auto / light / dark" aria-label="Change theme"></button>
+        <a class="btn primary hide-mobile" href="#/new" id="new-btn"></a>
+      </header>
+      <div id="banner"></div>
+      <div id="view" tabindex="-1"></div>
     </main>
+    <nav class="tabbar" id="tabbar" aria-label="Main navigation"></nav>
+    <a class="fab" href="#/new" aria-label="New ticket" id="fab"></a>
   </div>
+  <div id="modal-root"></div>
+  <div id="toasts" aria-live="polite"></div>
+  <noscript><p style="padding:24px">OpsBeacon needs JavaScript turned on.</p></noscript>
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

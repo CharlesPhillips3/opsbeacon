@@ -1,16 +1,48 @@
 {
-  "name": "My MSP",
+  "version": 2,
+  "template_version": 2,
+  "name": "My IT Desk",
+  "timezone": "America/Detroit",
   "offline_minutes": 15,
-  "technicians": ["hardwaremack-prog"],
+  "technicians": [],
   "companies": [
-    { "slug": "internal", "name": "Internal IT", "contact": "", "phone": "", "plan": "Internal" },
-    { "slug": "example-client", "name": "Example Client LLC", "contact": "Jane Doe", "phone": "(555) 010-0000", "plan": "Managed Pro" }
+    { "slug": "internal", "name": "Internal IT", "contact": "", "phone": "", "email": "", "plan": "Internal", "rate": null, "contacts": [] }
   ],
   "sla": {
-    "P1": { "response": 15,  "resolve": 240 },
-    "P2": { "response": 60,  "resolve": 480 },
-    "P3": { "response": 240, "resolve": 1440 },
-    "P4": { "response": 480, "resolve": 4320 }
+    "P1": { "response": 15,  "resolve": 240,  "calendar": "24x7" },
+    "P2": { "response": 60,  "resolve": 480,  "calendar": "business" },
+    "P3": { "response": 240, "resolve": 1440, "calendar": "business" },
+    "P4": { "response": 480, "resolve": 4320, "calendar": "business" }
   },
-  "alert_priority": { "critical": "P2", "warning": "P3" }
+  "business_hours": { "enabled": false, "timezone": "America/Detroit", "days": ["mon", "tue", "wed", "thu", "fri"], "start": "08:00", "end": "17:00", "holidays": [] },
+  "pause_statuses": ["waiting"],
+  "auto_close_resolved_days": 3,
+  "alerts": {
+    "priority": { "critical": "P2", "warning": "P3" },
+    "assign_to": null,
+    "mention": [],
+    "mention_on": ["critical"],
+    "auto_close": true,
+    "reopen_window_hours": 24
+  },
+  "policy": {
+    "thresholds": {},
+    "watch_services": { "windows": ["Spooler", "WinDefend"], "linux": ["ssh"] },
+    "clients": {},
+    "devices": {}
+  },
+  "devices": {},
+  "quick_replies": [
+    { "name": "Looking into it", "text": "Thanks for reporting this — I'm looking into it now and will update you shortly." },
+    { "name": "Need more info", "text": "Could you send a screenshot of the error and let me know when it started?" },
+    { "name": "Fixed — please confirm", "text": "This should be fixed now. Please confirm it's working on your end and I'll close the ticket." }
+  ],
+  "ticket_templates": [
+    { "name": "New hire setup", "title": "New hire setup — ", "type": "request", "priority": "P3",
+      "description": "**Start date:**\n**Role / department:**\n\n- [ ] Create accounts (email, VPN, line-of-business apps)\n- [ ] Prepare and image computer\n- [ ] Install OpsBeacon agent\n- [ ] Phone / extension\n- [ ] Walk through first-day login" },
+    { "name": "Employee offboarding", "title": "Offboarding — ", "type": "request", "priority": "P2",
+      "description": "**Last day:**\n\n- [ ] Disable accounts and reset passwords\n- [ ] Forward / archive mailbox\n- [ ] Collect laptop, badge and phone\n- [ ] Remove from shared drives and groups\n- [ ] Retire device in OpsBeacon" },
+    { "name": "Planned change", "title": "Change: ", "type": "change", "priority": "P3",
+      "description": "**What is changing:**\n**When (maintenance window):**\n**Risk / impact:**\n**Back-out plan:**\n**Approved by:**" }
+  ]
 }
